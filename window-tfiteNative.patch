@@ -1,0 +1,1299 @@
+diff --git a/chrome/browser/BUILD.gn b/chrome/browser/BUILD.gn
+index a7078b25fc27c..e6ea1ed8da3b7 100644
+--- a/chrome/browser/BUILD.gn
++++ b/chrome/browser/BUILD.gn
+@@ -1856,6 +1856,8 @@ static_library("browser") {
+     "//chrome/browser/tab_group_sync:factories",
+     "//chrome/browser/tab_group_sync:factories_impl",
+     "//chrome/browser/tab_group_sync:utils",
++    "//chrome/browser/tflite_native",
++    "//chrome/browser/tflite_native:tflite_native_models",
+     "//chrome/browser/task_manager",
+     "//chrome/browser/task_manager:impl",
+     "//chrome/browser/task_manager/common",
+diff --git a/chrome/browser/chrome_browser_interface_binders.cc b/chrome/browser/chrome_browser_interface_binders.cc
+index 3e072fb6c3a95..bbf4672c6aed3 100644
+--- a/chrome/browser/chrome_browser_interface_binders.cc
++++ b/chrome/browser/chrome_browser_interface_binders.cc
+@@ -14,6 +14,7 @@
+ #include "chrome/browser/accessibility/accessibility_labels_service_factory.h"
+ #include "chrome/browser/actor/actor_script_tool_receiver.h"
+ #include "chrome/browser/buildflags.h"
++#include "chrome/browser/tflite_native/tflite_native_service_impl.h"
+ #include "chrome/browser/dom_distiller/dom_distiller_service_factory.h"
+ #include "chrome/browser/navigation_predictor/navigation_predictor.h"
+ #include "chrome/browser/optimization_guide/optimization_guide_keyed_service.h"
+@@ -437,6 +438,9 @@ void BindCredentialManager(
+ void PopulateChromeFrameBinders(
+     mojo::BinderMapWithContext<content::RenderFrameHost*>* map,
+     content::RenderFrameHost* render_frame_host) {
++  map->Add<blink::mojom::TFLiteNativeProvider>(
++      &TFLiteNativeServiceImpl::Create);
++
+   map->Add<image_annotation::mojom::Annotator>(&BindImageAnnotator);
+ 
+   map->Add<blink::mojom::ScriptToolHost>(
+diff --git a/chrome/browser/tflite_native/BUILD.gn b/chrome/browser/tflite_native/BUILD.gn
+new file mode 100644
+index 0000000000000..ab47a51fedcbf
+--- /dev/null
++++ b/chrome/browser/tflite_native/BUILD.gn
+@@ -0,0 +1,39 @@
++# Copyright 2026 The Chromium Authors
++# Use of this source code is governed by a BSD-style license that can be
++# found in the LICENSE file.
++
++import("//build/config/chromeos/ui_mode.gni")
++
++source_set("tflite_native") {
++  sources = [
++    "tflite_native_service_impl.cc",
++    "tflite_native_service_impl.h",
++    "tflite_native_session_impl.cc",
++    "tflite_native_session_impl.h",
++  ]
++
++  deps = [
++    "//base",
++    "//chrome/common:constants",
++    "//content/public/browser",
++    "//mojo/public/cpp/bindings",
++    "//third_party/blink/public/mojom:mojom_platform",
++    "//third_party/tflite",
++    "//third_party/tflite:tflite_builtin_op_resolver",
++    "//third_party/tflite:tflite_public_headers",
++  ]
++
++  data = [
++    "models/distilbert-base-uncased-finetuned-sst-2-english.tflite",
++    "models/mobilenet_v2-1-0-224.tflite",
++  ]
++}
++
++# Copy model files next to the Chrome executable.
++copy("tflite_native_models") {
++  sources = [
++    "models/distilbert-base-uncased-finetuned-sst-2-english.tflite",
++    "models/mobilenet_v2-1-0-224.tflite",
++  ]
++  outputs = [ "$root_out_dir/models/{{source_file_part}}" ]
++}
+diff --git a/chrome/browser/tflite_native/models/distilbert-base-uncased-finetuned-sst-2-english.tflite b/chrome/browser/tflite_native/models/distilbert-base-uncased-finetuned-sst-2-english.tflite
+new file mode 100644
+index 0000000000000..3a241d92e4454
+Binary files /dev/null and b/chrome/browser/tflite_native/models/distilbert-base-uncased-finetuned-sst-2-english.tflite differ
+diff --git a/chrome/browser/tflite_native/models/mobilenet_v2-1-0-224.tflite b/chrome/browser/tflite_native/models/mobilenet_v2-1-0-224.tflite
+new file mode 100644
+index 0000000000000..56268e12a16e2
+Binary files /dev/null and b/chrome/browser/tflite_native/models/mobilenet_v2-1-0-224.tflite differ
+diff --git a/chrome/browser/tflite_native/tflite_native_service_impl.cc b/chrome/browser/tflite_native/tflite_native_service_impl.cc
+new file mode 100644
+index 0000000000000..d2da21b9dc1d0
+--- /dev/null
++++ b/chrome/browser/tflite_native/tflite_native_service_impl.cc
+@@ -0,0 +1,30 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/tflite_native/tflite_native_service_impl.h"
++
++#include "chrome/browser/tflite_native/tflite_native_session_impl.h"
++#include "content/public/browser/render_frame_host.h"
++
++// static
++void TFLiteNativeServiceImpl::Create(
++    content::RenderFrameHost* render_frame_host,
++    mojo::PendingReceiver<blink::mojom::TFLiteNativeProvider> receiver) {
++  // DocumentService prevents the implementation from leaking across
++  // navigations and handles RenderFrameHost lifetime automatically.
++  new TFLiteNativeServiceImpl(*render_frame_host, std::move(receiver));
++}
++
++TFLiteNativeServiceImpl::TFLiteNativeServiceImpl(
++    content::RenderFrameHost& render_frame_host,
++    mojo::PendingReceiver<blink::mojom::TFLiteNativeProvider> receiver)
++    : DocumentService(render_frame_host, std::move(receiver)) {}
++
++void TFLiteNativeServiceImpl::CreateSession(
++    blink::mojom::TFLiteDelegate delegate,
++    mojo::PendingReceiver<blink::mojom::TFLiteNativeSession> session) {
++  // TFLiteNativeSessionImpl is self-owned via mojo::MakeSelfOwnedReceiver
++  // semantics — it deletes itself when the mojo pipe disconnects.
++  TFLiteNativeSessionImpl::Create(delegate, std::move(session));
++}
+diff --git a/chrome/browser/tflite_native/tflite_native_service_impl.h b/chrome/browser/tflite_native/tflite_native_service_impl.h
+new file mode 100644
+index 0000000000000..cb963febb36c2
+--- /dev/null
++++ b/chrome/browser/tflite_native/tflite_native_service_impl.h
+@@ -0,0 +1,38 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_TFLITE_NATIVE_TFLITE_NATIVE_SERVICE_IMPL_H_
++#define CHROME_BROWSER_TFLITE_NATIVE_TFLITE_NATIVE_SERVICE_IMPL_H_
++
++#include "content/public/browser/document_service.h"
++#include "mojo/public/cpp/bindings/pending_receiver.h"
++#include "third_party/blink/public/mojom/tflite_native/tflite_native.mojom.h"
++
++namespace content {
++class RenderFrameHost;
++}
++
++class TFLiteNativeServiceImpl
++    : public content::DocumentService<blink::mojom::TFLiteNativeProvider> {
++ public:
++  static void Create(
++      content::RenderFrameHost* render_frame_host,
++      mojo::PendingReceiver<blink::mojom::TFLiteNativeProvider> receiver);
++
++  TFLiteNativeServiceImpl(const TFLiteNativeServiceImpl&) = delete;
++  TFLiteNativeServiceImpl& operator=(const TFLiteNativeServiceImpl&) = delete;
++
++  // blink::mojom::TFLiteNativeProvider:
++  void CreateSession(
++      blink::mojom::TFLiteDelegate delegate,
++      mojo::PendingReceiver<blink::mojom::TFLiteNativeSession> session)
++      override;
++
++ private:
++  TFLiteNativeServiceImpl(
++      content::RenderFrameHost& render_frame_host,
++      mojo::PendingReceiver<blink::mojom::TFLiteNativeProvider> receiver);
++};
++
++#endif  // CHROME_BROWSER_TFLITE_NATIVE_TFLITE_NATIVE_SERVICE_IMPL_H_
+diff --git a/chrome/browser/tflite_native/tflite_native_session_impl.cc b/chrome/browser/tflite_native/tflite_native_session_impl.cc
+new file mode 100644
+index 0000000000000..270547a4235dd
+--- /dev/null
++++ b/chrome/browser/tflite_native/tflite_native_session_impl.cc
+@@ -0,0 +1,295 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/tflite_native/tflite_native_session_impl.h"
++
++#include <cstring>
++#include <utility>
++
++#include "base/files/file_util.h"
++#include "base/functional/bind.h"
++#include "base/logging.h"
++#include "base/path_service.h"
++#include "base/task/thread_pool.h"
++#include "chrome/common/chrome_paths.h"
++#include "mojo/public/cpp/bindings/self_owned_receiver.h"
++#include "third_party/tflite/src/tensorflow/lite/core/interpreter_builder.h"
++#include "third_party/tflite/src/tensorflow/lite/delegates/gpu/delegate.h"
++#include "third_party/tflite/src/tensorflow/lite/interpreter.h"
++#include "third_party/tflite/src/tensorflow/lite/kernels/register.h"
++#include "third_party/tflite/src/tensorflow/lite/model.h"
++
++namespace {
++
++constexpr int kDefaultNumThreads = 4;
++
++}  // namespace
++
++TFLiteNativeSessionImpl::LoadModelResult::LoadModelResult() = default;
++TFLiteNativeSessionImpl::LoadModelResult::~LoadModelResult() = default;
++TFLiteNativeSessionImpl::RunResult::RunResult() = default;
++TFLiteNativeSessionImpl::RunResult::~RunResult() = default;
++
++// static
++void TFLiteNativeSessionImpl::Create(
++    blink::mojom::TFLiteDelegate delegate,
++    mojo::PendingReceiver<blink::mojom::TFLiteNativeSession> receiver) {
++  mojo::MakeSelfOwnedReceiver(
++      std::make_unique<TFLiteNativeSessionImpl>(delegate),
++      std::move(receiver));
++}
++
++TFLiteNativeSessionImpl::TFLiteNativeSessionImpl(
++    blink::mojom::TFLiteDelegate delegate)
++    : delegate_(delegate),
++      background_runner_(base::ThreadPool::CreateSequencedTaskRunner(
++          {base::MayBlock(), base::TaskPriority::USER_VISIBLE})) {}
++
++TFLiteNativeSessionImpl::~TFLiteNativeSessionImpl() = default;
++
++void TFLiteNativeSessionImpl::LoadModel(
++    const std::string& model_name,
++    LoadModelCallback callback) {
++  background_runner_->PostTaskAndReplyWithResult(
++      FROM_HERE,
++      base::BindOnce(&TFLiteNativeSessionImpl::DoLoadModel, delegate_,
++                      model_name),
++      base::BindOnce(&TFLiteNativeSessionImpl::OnModelLoaded,
++                      base::Unretained(this), std::move(callback)));
++}
++
++// static
++std::unique_ptr<TFLiteNativeSessionImpl::LoadModelResult>
++TFLiteNativeSessionImpl::DoLoadModel(
++    blink::mojom::TFLiteDelegate delegate,
++    const std::string& model_name) {
++  auto result = std::make_unique<LoadModelResult>();
++
++  // Resolve model path relative to the executable directory.
++  base::FilePath exe_dir;
++  if (!base::PathService::Get(base::DIR_EXE, &exe_dir)) {
++    result->error = "Failed to get executable directory";
++    return result;
++  }
++  base::FilePath model_path =
++      exe_dir.AppendASCII("models").AppendASCII(model_name + ".tflite");
++
++  // Read the model file from disk.
++  std::string file_contents;
++  if (!base::ReadFileToString(model_path, &file_contents)) {
++    result->error = "Failed to read model file: " + model_path.AsUTF8Unsafe();
++    return result;
++  }
++  result->model_data.assign(file_contents.begin(), file_contents.end());
++
++  result->model = tflite::FlatBufferModel::BuildFromBuffer(
++      reinterpret_cast<const char*>(result->model_data.data()),
++      result->model_data.size());
++  if (!result->model) {
++    result->error = "Failed to parse .tflite model";
++    return result;
++  }
++
++  tflite::ops::builtin::BuiltinOpResolver resolver;
++  tflite::InterpreterBuilder builder(*result->model, resolver);
++  builder.SetNumThreads(kDefaultNumThreads);
++
++  if (builder(&result->interpreter) != kTfLiteOk || !result->interpreter) {
++    result->error = "Failed to build TFLite interpreter";
++    return result;
++  }
++
++  // Apply GPU delegate if requested.
++  if (delegate == blink::mojom::TFLiteDelegate::kGpu) {
++    TfLiteGpuDelegateOptionsV2 gpu_opts = TfLiteGpuDelegateOptionsV2Default();
++    TfLiteDelegate* gpu_delegate = TfLiteGpuDelegateV2Create(&gpu_opts);
++    if (result->interpreter->ModifyGraphWithDelegate(gpu_delegate) !=
++        kTfLiteOk) {
++      TfLiteGpuDelegateV2Delete(gpu_delegate);
++      result->error = "GPU delegate failed — no OpenCL support available";
++      result->interpreter.reset();
++      return result;
++    }
++    // Note: delegate lifetime is managed by the interpreter after
++    // ModifyGraphWithDelegate succeeds.
++  }
++
++  if (result->interpreter->AllocateTensors() != kTfLiteOk) {
++    result->error = "Failed to allocate tensors";
++    result->interpreter.reset();
++    return result;
++  }
++
++  result->success = true;
++  return result;
++}
++
++void TFLiteNativeSessionImpl::OnModelLoaded(
++    LoadModelCallback callback,
++    std::unique_ptr<LoadModelResult> result) {
++  if (result->success) {
++    model_data_ = std::move(result->model_data);
++    model_ = std::move(result->model);
++    interpreter_ = std::move(result->interpreter);
++    std::move(callback).Run(true, std::nullopt);
++  } else {
++    std::move(callback).Run(false, result->error);
++  }
++}
++
++void TFLiteNativeSessionImpl::Run(const std::vector<float>& input,
++                                   RunCallback callback) {
++  if (!interpreter_) {
++    std::move(callback).Run(std::nullopt, "No model loaded");
++    return;
++  }
++
++  background_runner_->PostTaskAndReplyWithResult(
++      FROM_HERE,
++      base::BindOnce(&TFLiteNativeSessionImpl::DoRun, interpreter_.get(),
++                      input),
++      base::BindOnce(&TFLiteNativeSessionImpl::OnRunComplete,
++                      base::Unretained(this), std::move(callback)));
++}
++
++// static
++std::unique_ptr<TFLiteNativeSessionImpl::RunResult>
++TFLiteNativeSessionImpl::DoRun(tflite::Interpreter* interpreter,
++                                std::vector<float> input) {
++  auto result = std::make_unique<RunResult>();
++
++  TfLiteTensor* input_tensor =
++      interpreter->tensor(interpreter->inputs()[0]);
++  if (!input_tensor || !input_tensor->data.f) {
++    result->error = "Input tensor not available";
++    return result;
++  }
++
++  size_t expected_size = input_tensor->bytes / sizeof(float);
++  if (input.size() != expected_size) {
++    result->error = "Input size mismatch: expected " +
++                    std::to_string(expected_size) + ", got " +
++                    std::to_string(input.size());
++    return result;
++  }
++
++  std::memcpy(input_tensor->data.f, input.data(),
++              input.size() * sizeof(float));
++
++  if (interpreter->Invoke() != kTfLiteOk) {
++    result->error = "TFLite Invoke() failed";
++    return result;
++  }
++
++  TfLiteTensor* output_tensor =
++      interpreter->tensor(interpreter->outputs()[0]);
++  if (!output_tensor || !output_tensor->data.f) {
++    result->error = "Output tensor not available";
++    return result;
++  }
++
++  size_t output_size = output_tensor->bytes / sizeof(float);
++  result->output = std::vector<float>(output_tensor->data.f,
++                                       output_tensor->data.f + output_size);
++  return result;
++}
++
++void TFLiteNativeSessionImpl::OnRunComplete(
++    RunCallback callback,
++    std::unique_ptr<RunResult> result) {
++  if (result->output.has_value()) {
++    std::move(callback).Run(std::move(result->output), std::nullopt);
++  } else {
++    std::move(callback).Run(std::nullopt, result->error);
++  }
++}
++
++void TFLiteNativeSessionImpl::RunInt32(const std::vector<int32_t>& input,
++                                        RunInt32Callback callback) {
++  if (!interpreter_) {
++    std::move(callback).Run(std::nullopt, "No model loaded");
++    return;
++  }
++
++  background_runner_->PostTaskAndReplyWithResult(
++      FROM_HERE,
++      base::BindOnce(&TFLiteNativeSessionImpl::DoRunInt32, interpreter_.get(),
++                      input),
++      base::BindOnce(&TFLiteNativeSessionImpl::OnRunInt32Complete,
++                      base::Unretained(this), std::move(callback)));
++}
++
++// static
++std::unique_ptr<TFLiteNativeSessionImpl::RunResult>
++TFLiteNativeSessionImpl::DoRunInt32(tflite::Interpreter* interpreter,
++                                     std::vector<int32_t> input) {
++  auto result = std::make_unique<RunResult>();
++
++  const auto& inputs = interpreter->inputs();
++
++  // TFLite sorts input tensors alphabetically by name, so for models
++  // like DistilBERT: index 0 = attention_mask, index 1 = input_ids.
++  // For single-input models, index 0 is the only input.
++  bool has_attention_mask = inputs.size() >= 2;
++  int input_ids_index = has_attention_mask ? 1 : 0;
++  TfLiteTensor* input_ids_tensor = interpreter->tensor(inputs[input_ids_index]);
++  if (!input_ids_tensor || !input_ids_tensor->data.i32) {
++    result->error = "input_ids tensor not available (expected int32)";
++    return result;
++  }
++
++  size_t expected_size = input_ids_tensor->bytes / sizeof(int32_t);
++  if (input.size() != expected_size) {
++    result->error = "Input size mismatch: expected " +
++                    std::to_string(expected_size) + ", got " +
++                    std::to_string(input.size());
++    return result;
++  }
++
++  std::memcpy(input_ids_tensor->data.i32, input.data(),
++              input.size() * sizeof(int32_t));
++
++  // Auto-generate attention_mask from input_ids:
++  // 1 where input_ids[i] != 0, 0 where input_ids[i] == 0 (padding).
++  if (has_attention_mask) {
++    TfLiteTensor* attention_mask_tensor = interpreter->tensor(inputs[0]);
++    if (attention_mask_tensor && attention_mask_tensor->data.i32) {
++      size_t mask_size = attention_mask_tensor->bytes / sizeof(int32_t);
++      size_t fill_size = std::min(input.size(), mask_size);
++      for (size_t i = 0; i < fill_size; ++i) {
++        attention_mask_tensor->data.i32[i] = (input[i] != 0) ? 1 : 0;
++      }
++      for (size_t i = fill_size; i < mask_size; ++i) {
++        attention_mask_tensor->data.i32[i] = 0;
++      }
++    }
++  }
++
++  if (interpreter->Invoke() != kTfLiteOk) {
++    result->error = "TFLite Invoke() failed";
++    return result;
++  }
++
++  TfLiteTensor* output_tensor =
++      interpreter->tensor(interpreter->outputs()[0]);
++  if (!output_tensor || !output_tensor->data.f) {
++    result->error = "Output tensor not available";
++    return result;
++  }
++
++  size_t output_size = output_tensor->bytes / sizeof(float);
++  result->output = std::vector<float>(output_tensor->data.f,
++                                       output_tensor->data.f + output_size);
++  return result;
++}
++
++void TFLiteNativeSessionImpl::OnRunInt32Complete(
++    RunInt32Callback callback,
++    std::unique_ptr<RunResult> result) {
++  if (result->output.has_value()) {
++    std::move(callback).Run(std::move(result->output), std::nullopt);
++  } else {
++    std::move(callback).Run(std::nullopt, result->error);
++  }
++}
+diff --git a/chrome/browser/tflite_native/tflite_native_session_impl.h b/chrome/browser/tflite_native/tflite_native_session_impl.h
+new file mode 100644
+index 0000000000000..1c9513656af60
+--- /dev/null
++++ b/chrome/browser/tflite_native/tflite_native_session_impl.h
+@@ -0,0 +1,88 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_TFLITE_NATIVE_TFLITE_NATIVE_SESSION_IMPL_H_
++#define CHROME_BROWSER_TFLITE_NATIVE_TFLITE_NATIVE_SESSION_IMPL_H_
++
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "base/memory/scoped_refptr.h"
++#include "base/task/sequenced_task_runner.h"
++#include "mojo/public/cpp/bindings/pending_receiver.h"
++#include "third_party/blink/public/mojom/tflite_native/tflite_native.mojom.h"
++#include "third_party/tflite/src/tensorflow/lite/interpreter.h"
++#include "third_party/tflite/src/tensorflow/lite/model.h"
++
++// Browser-process implementation of a single TFLite inference session.
++// All TFLite operations run on a dedicated background sequence to avoid
++// blocking the browser UI/IO thread.
++//
++// Lifetime: self-owned via mojo::MakeSelfOwnedReceiver — destroyed when
++// the Mojo pipe disconnects.
++class TFLiteNativeSessionImpl : public blink::mojom::TFLiteNativeSession {
++ public:
++  static void Create(
++      blink::mojom::TFLiteDelegate delegate,
++      mojo::PendingReceiver<blink::mojom::TFLiteNativeSession> receiver);
++
++  explicit TFLiteNativeSessionImpl(blink::mojom::TFLiteDelegate delegate);
++
++  TFLiteNativeSessionImpl(const TFLiteNativeSessionImpl&) = delete;
++  TFLiteNativeSessionImpl& operator=(const TFLiteNativeSessionImpl&) = delete;
++
++  ~TFLiteNativeSessionImpl() override;
++
++  // blink::mojom::TFLiteNativeSession:
++  void LoadModel(const std::string& model_name,
++                 LoadModelCallback callback) override;
++  void Run(const std::vector<float>& input, RunCallback callback) override;
++  void RunInt32(const std::vector<int32_t>& input,
++                RunInt32Callback callback) override;
++
++ private:
++  struct LoadModelResult {
++    LoadModelResult();
++    ~LoadModelResult();
++    bool success = false;
++    std::string error;
++    std::vector<uint8_t> model_data;
++    std::unique_ptr<tflite::FlatBufferModel> model;
++    std::unique_ptr<tflite::Interpreter> interpreter;
++  };
++
++  struct RunResult {
++    RunResult();
++    ~RunResult();
++    std::optional<std::vector<float>> output;
++    std::string error;
++  };
++
++  static std::unique_ptr<LoadModelResult> DoLoadModel(
++      blink::mojom::TFLiteDelegate delegate,
++      const std::string& model_name);
++
++  static std::unique_ptr<RunResult> DoRun(tflite::Interpreter* interpreter,
++                                           std::vector<float> input);
++  static std::unique_ptr<RunResult> DoRunInt32(tflite::Interpreter* interpreter,
++                                                std::vector<int32_t> input);
++
++  void OnModelLoaded(LoadModelCallback callback,
++                     std::unique_ptr<LoadModelResult> result);
++  void OnRunComplete(RunCallback callback,
++                     std::unique_ptr<RunResult> result);
++  void OnRunInt32Complete(RunInt32Callback callback,
++                          std::unique_ptr<RunResult> result);
++
++  blink::mojom::TFLiteDelegate delegate_;
++  scoped_refptr<base::SequencedTaskRunner> background_runner_;
++
++  // Owned model data — must outlive FlatBufferModel.
++  std::vector<uint8_t> model_data_;
++  std::unique_ptr<tflite::FlatBufferModel> model_;
++  std::unique_ptr<tflite::Interpreter> interpreter_;
++};
++
++#endif  // CHROME_BROWSER_TFLITE_NATIVE_TFLITE_NATIVE_SESSION_IMPL_H_
+diff --git a/third_party/blink/public/mojom/BUILD.gn b/third_party/blink/public/mojom/BUILD.gn
+index e386899595f12..7989a9aa903aa 100644
+--- a/third_party/blink/public/mojom/BUILD.gn
++++ b/third_party/blink/public/mojom/BUILD.gn
+@@ -239,6 +239,7 @@ mojom("mojom_platform") {
+     "speculation_rules/speculation_rules.mojom",
+     "speech/speech_synthesis.mojom",
+     "subapps/sub_apps_service.mojom",
++    "tflite_native/tflite_native.mojom",
+     "timing/performance_mark_or_measure.mojom",
+     "timing/resource_timing.mojom",
+     "use_counter/use_counter_feature.mojom",
+diff --git a/third_party/blink/public/mojom/tflite_native/tflite_native.mojom b/third_party/blink/public/mojom/tflite_native/tflite_native.mojom
+new file mode 100644
+index 0000000000000..e685d405a1e97
+--- /dev/null
++++ b/third_party/blink/public/mojom/tflite_native/tflite_native.mojom
+@@ -0,0 +1,34 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++module blink.mojom;
++
++// Delegate type for TFLite inference hardware acceleration.
++enum TFLiteDelegate {
++  kCpu,     // CPU with XNNPACK acceleration (default).
++  kGpu,     // GPU via OpenCL delegate.
++};
++
++// Per-session interface bound to a single TFLite model instance.
++interface TFLiteNativeSession {
++  // Load a bundled .tflite model by name (e.g. "mobilenet_v2").
++  // The browser resolves the name to a file on disk.
++  // Returns true on success, or an error message on failure.
++  LoadModel(string model_name) => (bool success, string? error);
++
++  // Run a single forward pass with float32 input. Returns the output
++  // tensor as a flat float array, or an error message on failure.
++  Run(array<float> input) => (array<float>? output, string? error);
++
++  // Run a single forward pass with int32 input (e.g. token IDs for NLP
++  // models). Returns the output tensor as a flat float array.
++  RunInt32(array<int32> input) => (array<float>? output, string? error);
++};
++
++// Factory interface: the renderer calls CreateSession to obtain a
++// TFLiteNativeSession remote bound to a new interpreter instance.
++interface TFLiteNativeProvider {
++  CreateSession(TFLiteDelegate delegate,
++                pending_receiver<TFLiteNativeSession> session);
++};
+diff --git a/third_party/blink/renderer/bindings/generated_in_modules.gni b/third_party/blink/renderer/bindings/generated_in_modules.gni
+index 07b1d2f33ae1a..1c74a3005f13f 100644
+--- a/third_party/blink/renderer/bindings/generated_in_modules.gni
++++ b/third_party/blink/renderer/bindings/generated_in_modules.gni
+@@ -1302,6 +1302,8 @@ generated_dictionary_sources_in_modules = [
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_text_decoder_options.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_text_encoder_encode_into_result.cc",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_text_encoder_encode_into_result.h",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_tf_lite_native_session_options.cc",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_tf_lite_native_session_options.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_top_level_storage_access_permission_descriptor.cc",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_top_level_storage_access_permission_descriptor.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_translator_create_core_options.cc",
+@@ -1904,6 +1906,8 @@ generated_enumeration_sources_in_modules = [
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_summarizer_length.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_summarizer_type.cc",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_summarizer_type.h",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_tf_lite_native_delegate_type.cc",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_tf_lite_native_delegate_type.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_display_media_include_or_exclude.cc",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_display_media_include_or_exclude.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_display_media_system_window_or_exclude.cc",
+@@ -2934,6 +2938,10 @@ generated_interface_sources_in_modules = [
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_subtle_crypto.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_summarizer.cc",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_summarizer.h",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_tf_lite_native.cc",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_tf_lite_native.h",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_tf_lite_native_session.cc",
++  "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_tf_lite_native_session.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_svg_element.cc",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_svg_element.h",
+   "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_sync_event.cc",
+diff --git a/third_party/blink/renderer/bindings/idl_in_modules.gni b/third_party/blink/renderer/bindings/idl_in_modules.gni
+index 18135a6a24f2d..4e07df89ca6c8 100644
+--- a/third_party/blink/renderer/bindings/idl_in_modules.gni
++++ b/third_party/blink/renderer/bindings/idl_in_modules.gni
+@@ -805,6 +805,10 @@ static_idl_files_in_modules = [
+   "//third_party/blink/renderer/modules/subapps/sub_apps.idl",
+   "//third_party/blink/renderer/modules/subapps/sub_apps_add_params.idl",
+   "//third_party/blink/renderer/modules/subapps/sub_apps_list_result.idl",
++  "//third_party/blink/renderer/modules/tflite_native/tf_lite_native.idl",
++  "//third_party/blink/renderer/modules/tflite_native/tf_lite_native_session.idl",
++  "//third_party/blink/renderer/modules/tflite_native/tf_lite_native_session_options.idl",
++  "//third_party/blink/renderer/modules/tflite_native/window_tf_lite_native.idl",
+   "//third_party/blink/renderer/modules/vibration/navigator_vibration.idl",
+   "//third_party/blink/renderer/modules/video_rvfc/html_video_element_request_video_frame_callback.idl",
+   "//third_party/blink/renderer/modules/video_rvfc/video_frame_callback_metadata.idl",
+diff --git a/third_party/blink/renderer/modules/BUILD.gn b/third_party/blink/renderer/modules/BUILD.gn
+index 22cb6c9703837..c43cff4b883c0 100644
+--- a/third_party/blink/renderer/modules/BUILD.gn
++++ b/third_party/blink/renderer/modules/BUILD.gn
+@@ -146,6 +146,7 @@ component("modules") {
+     "//third_party/blink/renderer/modules/storage",
+     "//third_party/blink/renderer/modules/storage_access",
+     "//third_party/blink/renderer/modules/subapps",
++    "//third_party/blink/renderer/modules/tflite_native",
+     "//third_party/blink/renderer/modules/vibration",
+     "//third_party/blink/renderer/modules/video_rvfc",
+     "//third_party/blink/renderer/modules/virtualkeyboard",
+diff --git a/third_party/blink/renderer/modules/tflite_native/BUILD.gn b/third_party/blink/renderer/modules/tflite_native/BUILD.gn
+new file mode 100644
+index 0000000000000..dd463d4964140
+--- /dev/null
++++ b/third_party/blink/renderer/modules/tflite_native/BUILD.gn
+@@ -0,0 +1,16 @@
++# Copyright 2026 The Chromium Authors
++# Use of this source code is governed by a BSD-style license that can be
++# found in the LICENSE file.
++
++import("//third_party/blink/renderer/modules/modules.gni")
++
++blink_modules_sources("tflite_native") {
++  sources = [
++    "tf_lite_native.cc",
++    "tf_lite_native.h",
++    "tf_lite_native_session.cc",
++    "tf_lite_native_session.h",
++    "window_tf_lite_native.cc",
++    "window_tf_lite_native.h",
++  ]
++}
+diff --git a/third_party/blink/renderer/modules/tflite_native/tf_lite_native.cc b/third_party/blink/renderer/modules/tflite_native/tf_lite_native.cc
+new file mode 100644
+index 0000000000000..6140af53cccc6
+--- /dev/null
++++ b/third_party/blink/renderer/modules/tflite_native/tf_lite_native.cc
+@@ -0,0 +1,101 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "third_party/blink/renderer/modules/tflite_native/tf_lite_native.h"
++
++#include "base/task/single_thread_task_runner.h"
++#include "third_party/blink/public/platform/browser_interface_broker_proxy.h"
++#include "third_party/blink/renderer/bindings/core/v8/script_promise_resolver.h"
++#include "third_party/blink/renderer/bindings/modules/v8/v8_tf_lite_native_delegate_type.h"
++#include "third_party/blink/renderer/bindings/modules/v8/v8_tf_lite_native_session_options.h"
++#include "third_party/blink/renderer/modules/tflite_native/tf_lite_native_session.h"
++#include "third_party/blink/renderer/platform/bindings/exception_code.h"
++#include "third_party/blink/renderer/platform/bindings/exception_state.h"
++
++namespace blink {
++
++namespace {
++
++mojom::blink::TFLiteDelegate ConvertDelegate(
++    const V8TFLiteNativeDelegateType& delegate) {
++  switch (delegate.AsEnum()) {
++    case V8TFLiteNativeDelegateType::Enum::kCpu:
++      return mojom::blink::TFLiteDelegate::kCpu;
++    case V8TFLiteNativeDelegateType::Enum::kGpu:
++      return mojom::blink::TFLiteDelegate::kGpu;
++  }
++}
++
++}  // namespace
++
++TFLiteNative::TFLiteNative(ExecutionContext* execution_context)
++    : ExecutionContextClient(execution_context),
++      provider_(execution_context) {}
++
++void TFLiteNative::Trace(Visitor* visitor) const {
++  visitor->Trace(provider_);
++  visitor->Trace(pending_resolvers_);
++  ExecutionContextClient::Trace(visitor);
++  ScriptWrappable::Trace(visitor);
++}
++
++ScriptPromise<TFLiteNativeSession> TFLiteNative::createSession(
++    ScriptState* script_state,
++    TFLiteNativeSessionOptions* options,
++    ExceptionState& exception_state) {
++  if (!script_state->ContextIsValid()) {
++    exception_state.ThrowDOMException(DOMExceptionCode::kInvalidStateError,
++                                      "Invalid script state");
++    return EmptyPromise();
++  }
++
++  auto* resolver =
++      MakeGarbageCollected<ScriptPromiseResolver<TFLiteNativeSession>>(
++          script_state, exception_state.GetContext());
++  auto promise = resolver->Promise();
++
++  pending_resolvers_.insert(resolver);
++
++  EnsureServiceConnection();
++
++  mojom::blink::TFLiteDelegate delegate = ConvertDelegate(options->delegate());
++
++  mojo::PendingRemote<mojom::blink::TFLiteNativeSession> session_remote;
++  auto session_receiver = session_remote.InitWithNewPipeAndPassReceiver();
++
++  provider_->CreateSession(delegate, std::move(session_receiver));
++
++  auto* session = MakeGarbageCollected<TFLiteNativeSession>(
++      GetExecutionContext(), std::move(session_remote));
++
++  pending_resolvers_.erase(resolver);
++  resolver->Resolve(session);
++
++  return promise;
++}
++
++void TFLiteNative::EnsureServiceConnection() {
++  if (provider_.is_bound()) {
++    return;
++  }
++  GetExecutionContext()->GetBrowserInterfaceBroker().GetInterface(
++      provider_.BindNewPipeAndPassReceiver(
++          GetExecutionContext()->GetTaskRunner(TaskType::kMachineLearning)));
++  CHECK(provider_.is_bound());
++  provider_.set_disconnect_handler(
++      BindOnce(&TFLiteNative::OnServiceConnectionError,
++                     WrapWeakPersistent(this)));
++}
++
++void TFLiteNative::OnServiceConnectionError() {
++  provider_.reset();
++  for (const auto& resolver : pending_resolvers_) {
++    resolver->RejectWithDOMException(
++        DOMExceptionCode::kUnknownError,
++        "TFLite native service connection error.");
++  }
++  pending_resolvers_.clear();
++}
++
++}  // namespace blink
+diff --git a/third_party/blink/renderer/modules/tflite_native/tf_lite_native.h b/third_party/blink/renderer/modules/tflite_native/tf_lite_native.h
+new file mode 100644
+index 0000000000000..86658e751ffcd
+--- /dev/null
++++ b/third_party/blink/renderer/modules/tflite_native/tf_lite_native.h
+@@ -0,0 +1,54 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef THIRD_PARTY_BLINK_RENDERER_MODULES_TFLITE_NATIVE_TF_LITE_NATIVE_H_
++#define THIRD_PARTY_BLINK_RENDERER_MODULES_TFLITE_NATIVE_TF_LITE_NATIVE_H_
++
++#include "third_party/blink/public/mojom/tflite_native/tflite_native.mojom-blink.h"
++#include "third_party/blink/renderer/bindings/core/v8/script_promise.h"
++#include "third_party/blink/renderer/bindings/core/v8/script_promise_resolver.h"
++#include "third_party/blink/renderer/core/execution_context/execution_context.h"
++#include "third_party/blink/renderer/core/execution_context/execution_context_lifecycle_observer.h"
++#include "third_party/blink/renderer/modules/tflite_native/tf_lite_native_session.h"
++#include "third_party/blink/renderer/platform/bindings/script_wrappable.h"
++#include "third_party/blink/renderer/platform/heap/collection_support/heap_hash_set.h"
++#include "third_party/blink/renderer/platform/heap/member.h"
++#include "third_party/blink/renderer/platform/mojo/heap_mojo_remote.h"
++
++namespace blink {
++
++class ExceptionState;
++class ScriptState;
++class TFLiteNativeSessionOptions;
++
++class TFLiteNative final : public ScriptWrappable,
++                           public ExecutionContextClient {
++  DEFINE_WRAPPERTYPEINFO();
++
++ public:
++  explicit TFLiteNative(ExecutionContext* execution_context);
++
++  TFLiteNative(const TFLiteNative&) = delete;
++  TFLiteNative& operator=(const TFLiteNative&) = delete;
++
++  void Trace(Visitor*) const override;
++
++  // IDL interface:
++  ScriptPromise<TFLiteNativeSession> createSession(
++      ScriptState* script_state,
++      TFLiteNativeSessionOptions* options,
++      ExceptionState& exception_state);
++
++ private:
++  void EnsureServiceConnection();
++  void OnServiceConnectionError();
++
++  HeapMojoRemote<mojom::blink::TFLiteNativeProvider> provider_;
++  HeapHashSet<Member<ScriptPromiseResolver<TFLiteNativeSession>>>
++      pending_resolvers_;
++};
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_MODULES_TFLITE_NATIVE_TF_LITE_NATIVE_H_
+diff --git a/third_party/blink/renderer/modules/tflite_native/tf_lite_native.idl b/third_party/blink/renderer/modules/tflite_native/tf_lite_native.idl
+new file mode 100644
+index 0000000000000..d616c668fa99e
+--- /dev/null
++++ b/third_party/blink/renderer/modules/tflite_native/tf_lite_native.idl
+@@ -0,0 +1,12 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++[
++    Exposed=Window,
++    SecureContext
++] interface TFLiteNative {
++    [CallWith=ScriptState, RaisesException]
++    Promise<TFLiteNativeSession> createSession(
++        optional TFLiteNativeSessionOptions options = {});
++};
+diff --git a/third_party/blink/renderer/modules/tflite_native/tf_lite_native_session.cc b/third_party/blink/renderer/modules/tflite_native/tf_lite_native_session.cc
+new file mode 100644
+index 0000000000000..83567ea5b54c2
+--- /dev/null
++++ b/third_party/blink/renderer/modules/tflite_native/tf_lite_native_session.cc
+@@ -0,0 +1,164 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "third_party/blink/renderer/modules/tflite_native/tf_lite_native_session.h"
++
++#include "base/functional/bind.h"
++#include "base/task/single_thread_task_runner.h"
++#include "third_party/blink/renderer/bindings/core/v8/script_promise_resolver.h"
++#include "third_party/blink/renderer/core/execution_context/execution_context.h"
++#include "third_party/blink/renderer/core/typed_arrays/dom_typed_array.h"
++#include "third_party/blink/renderer/platform/bindings/exception_code.h"
++#include "third_party/blink/renderer/platform/bindings/exception_state.h"
++#include "third_party/blink/renderer/platform/heap/persistent.h"
++#include "third_party/blink/renderer/platform/wtf/functional.h"
++
++namespace blink {
++
++TFLiteNativeSession::TFLiteNativeSession(
++    ExecutionContext* execution_context,
++    mojo::PendingRemote<mojom::blink::TFLiteNativeSession> session_remote)
++    : session_(execution_context) {
++  session_.Bind(std::move(session_remote),
++                execution_context->GetTaskRunner(TaskType::kInternalDefault));
++}
++
++void TFLiteNativeSession::Trace(Visitor* visitor) const {
++  visitor->Trace(session_);
++  ScriptWrappable::Trace(visitor);
++}
++
++ScriptPromise<IDLUndefined> TFLiteNativeSession::loadModel(
++    ScriptState* script_state,
++    const String& model_name,
++    ExceptionState& exception_state) {
++  if (!session_.is_bound()) {
++    exception_state.ThrowDOMException(DOMExceptionCode::kInvalidStateError,
++                                      "Session has been disposed");
++    return EmptyPromise();
++  }
++
++  auto* resolver = MakeGarbageCollected<ScriptPromiseResolver<IDLUndefined>>(
++      script_state, exception_state.GetContext());
++  auto promise = resolver->Promise();
++
++  session_->LoadModel(
++      model_name,
++      BindOnce(
++          [](ScriptPromiseResolver<IDLUndefined>* resolver, bool success,
++             const String& error) {
++            if (!resolver->GetExecutionContext()) {
++              return;
++            }
++            if (success) {
++              resolver->Resolve();
++            } else {
++              resolver->RejectWithDOMException(
++                  DOMExceptionCode::kOperationError,
++                  error ? error : "Failed to load model");
++            }
++          },
++          WrapPersistent(resolver)));
++
++  return promise;
++}
++
++ScriptPromise<NotShared<DOMFloat32Array>> TFLiteNativeSession::run(
++    ScriptState* script_state,
++    NotShared<DOMFloat32Array> input,
++    ExceptionState& exception_state) {
++  if (!session_.is_bound()) {
++    exception_state.ThrowDOMException(DOMExceptionCode::kInvalidStateError,
++                                      "Session has been disposed");
++    return EmptyPromise();
++  }
++
++  auto* resolver =
++      MakeGarbageCollected<ScriptPromiseResolver<NotShared<DOMFloat32Array>>>(
++          script_state, exception_state.GetContext());
++  auto promise = resolver->Promise();
++
++  // Copy input floats into a vector for Mojo transport.
++  const float* input_data = input->Data();
++  size_t input_length = input->length();
++  Vector<float> input_vec(
++      base::span<const float>(input_data, input_length));
++
++  session_->Run(
++      std::move(input_vec),
++      BindOnce(
++          [](ScriptPromiseResolver<NotShared<DOMFloat32Array>>* resolver,
++             const std::optional<Vector<float>>& output,
++             const String& error) {
++            if (!resolver->GetExecutionContext()) {
++              return;
++            }
++            if (output.has_value()) {
++              auto* result = DOMFloat32Array::Create(output->size());
++              memcpy(result->Data(), output->data(),
++                     output->size() * sizeof(float));
++              resolver->Resolve(NotShared<DOMFloat32Array>(result));
++            } else {
++              resolver->RejectWithDOMException(
++                  DOMExceptionCode::kOperationError,
++                  error ? error : "Inference failed");
++            }
++          },
++          WrapPersistent(resolver)));
++
++  return promise;
++}
++
++ScriptPromise<NotShared<DOMFloat32Array>> TFLiteNativeSession::runInt32(
++    ScriptState* script_state,
++    NotShared<DOMInt32Array> input,
++    ExceptionState& exception_state) {
++  if (!session_.is_bound()) {
++    exception_state.ThrowDOMException(DOMExceptionCode::kInvalidStateError,
++                                      "Session has been disposed");
++    return EmptyPromise();
++  }
++
++  auto* resolver =
++      MakeGarbageCollected<ScriptPromiseResolver<NotShared<DOMFloat32Array>>>(
++          script_state, exception_state.GetContext());
++  auto promise = resolver->Promise();
++
++  const int32_t* input_data = input->Data();
++  size_t input_length = input->length();
++  Vector<int32_t> input_vec(
++      base::span<const int32_t>(input_data, input_length));
++
++  session_->RunInt32(
++      std::move(input_vec),
++      BindOnce(
++          [](ScriptPromiseResolver<NotShared<DOMFloat32Array>>* resolver,
++             const std::optional<Vector<float>>& output,
++             const String& error) {
++            if (!resolver->GetExecutionContext()) {
++              return;
++            }
++            if (output.has_value()) {
++              auto* result = DOMFloat32Array::Create(output->size());
++              memcpy(result->Data(), output->data(),
++                     output->size() * sizeof(float));
++              resolver->Resolve(NotShared<DOMFloat32Array>(result));
++            } else {
++              resolver->RejectWithDOMException(
++                  DOMExceptionCode::kOperationError,
++                  error ? error : "Inference failed");
++            }
++          },
++          WrapPersistent(resolver)));
++
++  return promise;
++}
++
++ScriptPromise<IDLUndefined> TFLiteNativeSession::dispose(
++    ScriptState* script_state) {
++  session_.reset();
++  return ToResolvedUndefinedPromise(script_state);
++}
++
++}  // namespace blink
+diff --git a/third_party/blink/renderer/modules/tflite_native/tf_lite_native_session.h b/third_party/blink/renderer/modules/tflite_native/tf_lite_native_session.h
+new file mode 100644
+index 0000000000000..04b5a8225e0e5
+--- /dev/null
++++ b/third_party/blink/renderer/modules/tflite_native/tf_lite_native_session.h
+@@ -0,0 +1,54 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef THIRD_PARTY_BLINK_RENDERER_MODULES_TFLITE_NATIVE_TF_LITE_NATIVE_SESSION_H_
++#define THIRD_PARTY_BLINK_RENDERER_MODULES_TFLITE_NATIVE_TF_LITE_NATIVE_SESSION_H_
++
++#include "third_party/blink/public/mojom/tflite_native/tflite_native.mojom-blink.h"
++#include "third_party/blink/renderer/bindings/core/v8/script_promise.h"
++#include "third_party/blink/renderer/core/typed_arrays/dom_typed_array.h"
++#include "third_party/blink/renderer/platform/bindings/script_wrappable.h"
++#include "third_party/blink/renderer/platform/mojo/heap_mojo_remote.h"
++
++namespace blink {
++
++class ExceptionState;
++class ExecutionContext;
++class ScriptState;
++
++class TFLiteNativeSession final : public ScriptWrappable {
++  DEFINE_WRAPPERTYPEINFO();
++
++ public:
++  TFLiteNativeSession(
++      ExecutionContext* execution_context,
++      mojo::PendingRemote<mojom::blink::TFLiteNativeSession> session_remote);
++
++  TFLiteNativeSession(const TFLiteNativeSession&) = delete;
++  TFLiteNativeSession& operator=(const TFLiteNativeSession&) = delete;
++
++  void Trace(Visitor*) const override;
++
++  // IDL interface:
++  ScriptPromise<IDLUndefined> loadModel(ScriptState* script_state,
++                                         const String& model_name,
++                                         ExceptionState& exception_state);
++
++  ScriptPromise<NotShared<DOMFloat32Array>> run(ScriptState* script_state,
++                                      NotShared<DOMFloat32Array> input,
++                                      ExceptionState& exception_state);
++
++  ScriptPromise<NotShared<DOMFloat32Array>> runInt32(ScriptState* script_state,
++                                      NotShared<DOMInt32Array> input,
++                                      ExceptionState& exception_state);
++
++  ScriptPromise<IDLUndefined> dispose(ScriptState* script_state);
++
++ private:
++  HeapMojoRemote<mojom::blink::TFLiteNativeSession> session_;
++};
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_MODULES_TFLITE_NATIVE_TF_LITE_NATIVE_SESSION_H_
+diff --git a/third_party/blink/renderer/modules/tflite_native/tf_lite_native_session.idl b/third_party/blink/renderer/modules/tflite_native/tf_lite_native_session.idl
+new file mode 100644
+index 0000000000000..d3448b30987d4
+--- /dev/null
++++ b/third_party/blink/renderer/modules/tflite_native/tf_lite_native_session.idl
+@@ -0,0 +1,20 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++[
++    Exposed=Window,
++    SecureContext
++] interface TFLiteNativeSession {
++    [CallWith=ScriptState, RaisesException]
++    Promise<undefined> loadModel(DOMString modelName);
++
++    [CallWith=ScriptState, RaisesException]
++    Promise<Float32Array> run(Float32Array input);
++
++    [CallWith=ScriptState, RaisesException]
++    Promise<Float32Array> runInt32(Int32Array input);
++
++    [CallWith=ScriptState]
++    Promise<undefined> dispose();
++};
+diff --git a/third_party/blink/renderer/modules/tflite_native/tf_lite_native_session_options.idl b/third_party/blink/renderer/modules/tflite_native/tf_lite_native_session_options.idl
+new file mode 100644
+index 0000000000000..faa29f2595b9e
+--- /dev/null
++++ b/third_party/blink/renderer/modules/tflite_native/tf_lite_native_session_options.idl
+@@ -0,0 +1,9 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++enum TFLiteNativeDelegateType { "cpu", "gpu" };
++
++dictionary TFLiteNativeSessionOptions {
++  TFLiteNativeDelegateType delegate = "cpu";
++};
+diff --git a/third_party/blink/renderer/modules/tflite_native/window_tf_lite_native.cc b/third_party/blink/renderer/modules/tflite_native/window_tf_lite_native.cc
+new file mode 100644
+index 0000000000000..1dc5a97b458e6
+--- /dev/null
++++ b/third_party/blink/renderer/modules/tflite_native/window_tf_lite_native.cc
+@@ -0,0 +1,62 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "third_party/blink/renderer/modules/tflite_native/window_tf_lite_native.h"
++
++#include "third_party/blink/renderer/core/frame/local_dom_window.h"
++#include "third_party/blink/renderer/modules/tflite_native/tf_lite_native.h"
++#include "third_party/blink/renderer/platform/heap/garbage_collected.h"
++#include "third_party/blink/renderer/platform/supplementable.h"
++
++namespace blink {
++
++namespace {
++
++class WindowTFLiteNativeImpl final
++    : public GarbageCollected<WindowTFLiteNativeImpl>,
++      public Supplement<LocalDOMWindow> {
++ public:
++  static const char kSupplementName[];
++
++  static WindowTFLiteNativeImpl& From(LocalDOMWindow& window) {
++    auto* supplement =
++        Supplement<LocalDOMWindow>::From<WindowTFLiteNativeImpl>(window);
++    if (!supplement) {
++      supplement = MakeGarbageCollected<WindowTFLiteNativeImpl>(window);
++      Supplement<LocalDOMWindow>::ProvideTo(window, supplement);
++    }
++    return *supplement;
++  }
++
++  explicit WindowTFLiteNativeImpl(LocalDOMWindow& window)
++      : Supplement<LocalDOMWindow>(window) {}
++
++  TFLiteNative* GetTFLiteNative(LocalDOMWindow& window) {
++    if (!tflite_native_) {
++      tflite_native_ =
++          MakeGarbageCollected<TFLiteNative>(window.GetExecutionContext());
++    }
++    return tflite_native_.Get();
++  }
++
++  void Trace(Visitor* visitor) const override {
++    visitor->Trace(tflite_native_);
++    Supplement<LocalDOMWindow>::Trace(visitor);
++  }
++
++ private:
++  Member<TFLiteNative> tflite_native_;
++};
++
++const char WindowTFLiteNativeImpl::kSupplementName[] =
++    "WindowTFLiteNativeImpl";
++
++}  // namespace
++
++// static
++TFLiteNative* WindowTFLiteNative::tfliteNative(LocalDOMWindow& window) {
++  return WindowTFLiteNativeImpl::From(window).GetTFLiteNative(window);
++}
++
++}  // namespace blink
+diff --git a/third_party/blink/renderer/modules/tflite_native/window_tf_lite_native.h b/third_party/blink/renderer/modules/tflite_native/window_tf_lite_native.h
+new file mode 100644
+index 0000000000000..7cdb2f01b5c4a
+--- /dev/null
++++ b/third_party/blink/renderer/modules/tflite_native/window_tf_lite_native.h
+@@ -0,0 +1,24 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef THIRD_PARTY_BLINK_RENDERER_MODULES_TFLITE_NATIVE_WINDOW_TF_LITE_NATIVE_H_
++#define THIRD_PARTY_BLINK_RENDERER_MODULES_TFLITE_NATIVE_WINDOW_TF_LITE_NATIVE_H_
++
++#include "third_party/blink/renderer/platform/wtf/allocator/allocator.h"
++
++namespace blink {
++
++class LocalDOMWindow;
++class TFLiteNative;
++
++class WindowTFLiteNative {
++  STATIC_ONLY(WindowTFLiteNative);
++
++ public:
++  static TFLiteNative* tfliteNative(LocalDOMWindow&);
++};
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_MODULES_TFLITE_NATIVE_WINDOW_TF_LITE_NATIVE_H_
+diff --git a/third_party/blink/renderer/modules/tflite_native/window_tf_lite_native.idl b/third_party/blink/renderer/modules/tflite_native/window_tf_lite_native.idl
+new file mode 100644
+index 0000000000000..5a426afadaac2
+--- /dev/null
++++ b/third_party/blink/renderer/modules/tflite_native/window_tf_lite_native.idl
+@@ -0,0 +1,10 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++[
++    ImplementedAs=WindowTFLiteNative,
++    SecureContext
++] partial interface Window {
++    [SameObject] readonly attribute TFLiteNative tfliteNative;
++};
+diff --git a/third_party/tflite/BUILD.gn b/third_party/tflite/BUILD.gn
+index 2f7d91142185e..aec2c4ddead56 100644
+--- a/third_party/tflite/BUILD.gn
++++ b/third_party/tflite/BUILD.gn
+@@ -158,6 +158,7 @@ config("tflite_flags") {
+ 
+     defines += [
+       "CL_DELEGATE_NO_GL",
++      "CL_ENABLE_BETA_EXTENSIONS",
+       "CL_TARGET_OPENCL_VERSION=300",
+     ]
+   }
+@@ -270,6 +271,7 @@ tflite_static_library("tflite_builtin_op_resolver") {
+ 
+   visibility = [
+     ":tflite_benchmark",
++    "//chrome/browser/tflite_native/*",
+     "//components/optimization_guide/internal/*",
+     "//modules/*",
+     "//services/webnn/*",
+diff --git a/third_party/win_build_output/midl/chrome/updater/app/server/win/x64/updater_legacy_idl.tlb b/third_party/win_build_output/midl/chrome/updater/app/server/win/x64/updater_legacy_idl.tlb
+index 6f219cfe7b2ee..a4b15900493a0 100644
+Binary files a/third_party/win_build_output/midl/chrome/updater/app/server/win/x64/updater_legacy_idl.tlb and b/third_party/win_build_output/midl/chrome/updater/app/server/win/x64/updater_legacy_idl.tlb differ
+diff --git a/third_party/win_build_output/midl/chrome/updater/app/server/win/x64/updater_legacy_idl_system.tlb b/third_party/win_build_output/midl/chrome/updater/app/server/win/x64/updater_legacy_idl_system.tlb
+index 477ec8c618370..c465d9fe6583f 100644
+Binary files a/third_party/win_build_output/midl/chrome/updater/app/server/win/x64/updater_legacy_idl_system.tlb and b/third_party/win_build_output/midl/chrome/updater/app/server/win/x64/updater_legacy_idl_system.tlb differ
+diff --git a/third_party/win_build_output/midl/chrome/updater/app/server/win/x64/updater_legacy_idl_user.tlb b/third_party/win_build_output/midl/chrome/updater/app/server/win/x64/updater_legacy_idl_user.tlb
+index 2376e01e754b2..886f04604cc9f 100644
+Binary files a/third_party/win_build_output/midl/chrome/updater/app/server/win/x64/updater_legacy_idl_user.tlb and b/third_party/win_build_output/midl/chrome/updater/app/server/win/x64/updater_legacy_idl_user.tlb differ
+diff --git a/third_party/win_build_output/midl/chrome/windows_services/elevated_tracing_service/x64/tracing_service_idl.tlb b/third_party/win_build_output/midl/chrome/windows_services/elevated_tracing_service/x64/tracing_service_idl.tlb
+index f86462bf5a5cb..5080e0684654f 100644
+Binary files a/third_party/win_build_output/midl/chrome/windows_services/elevated_tracing_service/x64/tracing_service_idl.tlb and b/third_party/win_build_output/midl/chrome/windows_services/elevated_tracing_service/x64/tracing_service_idl.tlb differ
